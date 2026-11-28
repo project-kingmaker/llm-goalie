@@ -1,0 +1,7 @@
+# Generated data
+data/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
