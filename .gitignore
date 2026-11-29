@@ -1,3 +1,10 @@
+# Generated data
+data/
+passages.jsonl
+
+# Source chapters (IP — not committed)
+chapters/
+
 # Python
 __pycache__/
 *.pyc
