@@ -398,9 +398,3 @@ llm-goalie/
 - **Engine Code (`llm-goalie`)**: Released under the [MIT License](https://opensource.org/licenses/MIT).
 - **Case Study Data**: The `llama3.2-3b-ninjutsu` models were fine-tuned on content derived from [*Modern Applications of Ninjutsu*](https://ninjainbrazil.com/book). Source text files are not redistributed in this repository; users can supply their own Markdown documents in `chapters/`.
 - **Built on**: [Apple MLX](https://github.com/ml-explore/mlx), [MLX-LM](https://github.com/ml-explore/mlx-examples/tree/main/llms/mlx_lm), and [EleutherAI lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness).
-
----
-
-<div align="center">
-  <sub>Engineered by <a href="https://github.com/itslenoid"><b>Leonid</b></a> • Built with Apple Silicon & MLX</sub>
-</div>
