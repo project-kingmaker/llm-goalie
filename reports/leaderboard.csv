@@ -1,0 +1,6 @@
+Rank,Run,Val Loss,Val PPL,Best Step,Status,Config
+1,lora_r8_l16_lr5e5,2.5400,12.6797,50,early_stop,"lr=lr5e5, scale=20, dropout=0.0"
+2,lora_r8_l16_lr1e5,2.5620,12.9617,100,early_stop,"lr=lr1e5, scale=20, dropout=0.0"
+3,lora_r8_l16_lr1e5_s16,2.5640,12.9877,100,completed,"lr=s16, scale=16, dropout=0.0"
+4,lora_r8_l16_lr2e5,2.5660,13.0137,50,early_stop,"lr=lr2e5, scale=20, dropout=0.0"
+5,lora_r8_l16_lr1e5_d05,2.6000,13.4637,50,early_stop,"lr=d05, scale=20, dropout=0.05"

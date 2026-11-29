@@ -179,6 +179,7 @@ def _write_train_config(config: dict) -> str:
         "grad_accumulation_steps": config.get("grad_accumulation_steps", 1),
         "grad_checkpoint": config.get("grad_checkpoint", False),
         "mask_prompt": config.get("mask_prompt", False),
+        "steps_per_report": config.get("steps_per_report", 10),
     }
     # LoRA/DoRA parameters must be nested under lora_parameters
     if config["fine_tune_type"] in ("lora", "dora"):
@@ -1622,6 +1623,8 @@ def build_experiments(sweep_cfg: dict, runs_dir: str, force: bool) -> list[dict]
     grad_checkpoint = sweep_cfg.get("grad_checkpoint", False)
     optimizer = sweep_cfg.get("optimizer", "adamw")
     seed = sweep_cfg.get("seed", DEFAULT_SEED)
+    steps_per_report = sweep_cfg.get("steps_per_report", 10)
+    mask_prompt = sweep_cfg.get("mask_prompt", False)
 
     for exp in sweep_cfg.get("sweep", []):
         name = exp.get("name", f"{exp.get('fine_tune_type', 'lora')}_r{exp.get('rank', 8)}")
@@ -1634,6 +1637,7 @@ def build_experiments(sweep_cfg: dict, runs_dir: str, force: bool) -> list[dict]
             "adapter_path": adapter_path,
             "iters": iters,
             "steps_per_eval": steps_per_eval,
+            "steps_per_report": steps_per_report,
             "save_every": save_every,
             "max_seq_length": max_seq_length,
             "batch_size": batch_size,
@@ -1642,13 +1646,13 @@ def build_experiments(sweep_cfg: dict, runs_dir: str, force: bool) -> list[dict]
             "grad_checkpoint": grad_checkpoint,
             "optimizer": optimizer,
             "seed": seed,
+            "mask_prompt": mask_prompt,
             "fine_tune_type": exp.get("fine_tune_type", "lora"),
             "num_layers": exp.get("num_layers", 16),
             "learning_rate": exp.get("learning_rate", 1e-5),
             "rank": exp.get("rank"),
             "scale": exp.get("scale"),
             "dropout": exp.get("dropout"),
-            "mask_prompt": exp.get("mask_prompt", True),
         }
 
         run_dir = pathlib.Path(adapter_path).parent
