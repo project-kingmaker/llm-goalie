@@ -47,7 +47,9 @@ The project generates instruction-tuning data in two stages: **chunking** raw te
 
 ### Step 1: Chunk passages
 
-Splits Markdown chapter files into passages (250–800 words each):
+Splits Markdown chapter files into passages (250–800 words each).
+
+**Preparation:** place `.md` chapter files in the `chapters/` directory before running.
 
 ```bash
 python3 chunk_passages.py
@@ -196,7 +198,10 @@ Run the entire pipeline from raw chapters to trained adapter:
 pip install mlx-lm pyyaml openai huggingface_hub
 huggingface-cli login
 
-# 2. Generate training data
+# 2. Place chapter .md files in chapters/
+#    (see data source below)
+
+# 3. Generate training data
 python3 chunk_passages.py
 python3 backtranslate.py
 
@@ -215,3 +220,5 @@ The best adapter is saved in `runs/<winner_name>/adapters.safetensors` and a cop
 ## License
 
 Training data derived from *Modern Applications of Ninjutsu*: https://ninjainbrazil.com/book
+
+Source chapters are not included in this repository due to licensing restrictions. Users must obtain their own copy and place `.md` files in the `chapters/` directory before running the data pipeline.
