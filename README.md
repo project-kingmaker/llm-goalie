@@ -309,7 +309,6 @@ python3 sweep_and_bench.py --stage cleanup   # Reclaim disk space (remove fused 
 
 Deploy the winning adapter anywhere with zero friction:
 
-````carousel
 ```bash
 # Option 1: Native MLX CLI (Fastest on macOS)
 huggingface-cli download itslenoid/llama3.2-3b-ninjutsu --local-dir ./adapter
@@ -320,7 +319,7 @@ python -m mlx_lm.generate \
   --prompt "What are the primary mechanics of learning a physical skill?" \
   --max-tokens 256
 ```
-<!-- slide -->
+
 ```python
 # Option 2: PyTorch / Hugging Face Transformers & PEFT
 import torch
@@ -341,7 +340,7 @@ inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, ret
 outputs = model.generate(inputs, max_new_tokens=256)
 print(tokenizer.decode(outputs[0], skip_special_tokens=True))
 ```
-<!-- slide -->
+
 ```bash
 # Option 3: Fused Standalone Model (Single binary / weight directory)
 huggingface-cli download itslenoid/llama3.2-3b-ninjutsu-fused --local-dir ./fused-model
@@ -351,7 +350,7 @@ python -m mlx_lm.generate \
   --prompt "Explain the concept of tactical positioning in martial practice." \
   --max-tokens 256
 ```
-````
+
 
 ---
 
