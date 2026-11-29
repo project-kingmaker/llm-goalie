@@ -155,43 +155,50 @@ def save_run_config(run_dir: pathlib.Path, cfg: dict) -> pathlib.Path:
 # ---------------------------------------------------------------------------
 
 
+def _write_train_config(config: dict) -> str:
+    """
+    Write a per-run YAML config file in the format MLX expects.
+    LoRA hyperparameters go inside the 'lora_parameters' nested dict.
+    Returns the path so the caller can log it (optional).
+    """
+    path = pathlib.Path(config["adapter_path"]).parent / "_mlx_train_config.yaml"
+    train_cfg = {
+        "model": config["model"],
+        "data": config["data_dir"],
+        "adapter_path": config["adapter_path"],
+        "iters": config["iters"],
+        "steps_per_eval": config["steps_per_eval"],
+        "save_every": config["save_every"],
+        "num_layers": config["num_layers"],
+        "batch_size": config["batch_size"],
+        "learning_rate": config["learning_rate"],
+        "max_seq_length": config["max_seq_length"],
+        "val_batches": config.get("val_batches", -1),
+        "optimizer": config.get("optimizer", "adamw"),
+        "seed": config.get("seed", DEFAULT_SEED),
+        "grad_accumulation_steps": config.get("grad_accumulation_steps", 1),
+        "grad_checkpoint": config.get("grad_checkpoint", False),
+        "mask_prompt": config.get("mask_prompt", False),
+    }
+    # LoRA/DoRA parameters must be nested under lora_parameters
+    if config["fine_tune_type"] in ("lora", "dora"):
+        train_cfg["lora_parameters"] = {
+            "rank": config.get("rank", 8),
+            "scale": config.get("scale", 20.0),
+            "dropout": config.get("dropout", 0.0),
+        }
+    with open(path, "w") as f:
+        yaml.dump(train_cfg, f, default_flow_style=False)
+    return str(path)
+
+
 def _build_lora_train_cmd(config: dict) -> list[str]:
-    """Build the CLI command for mlx_lm.lora --train."""
-    cmd = [
+    """Build the CLI command for mlx_lm.lora --train via YAML config."""
+    config_path = _write_train_config(config)
+    return [
         sys.executable, "-m", "mlx_lm.lora",
-        "--model", config["model"],
-        "--train",
-        "--data", config["data_dir"],
-        "--fine-tune-type", config["fine_tune_type"],
-        "--adapter-path", config["adapter_path"],
-        "--iters", str(config["iters"]),
-        "--steps-per-eval", str(config["steps_per_eval"]),
-        "--save-every", str(config["save_every"]),
-        "--num-layers", str(config["num_layers"]),
-        "--batch-size", str(config["batch_size"]),
-        "--learning-rate", str(config["learning_rate"]),
-        "--max-seq-length", str(config["max_seq_length"]),
-        "--val-batches", str(config.get("val_batches", -1)),
-        "--optimizer", config.get("optimizer", "adamw"),
-        "--seed", str(config.get("seed", DEFAULT_SEED)),
+        "--train", "-c", config_path,
     ]
-    if config.get("mask_prompt"):
-        cmd.append("--mask-prompt")
-    if config.get("grad_checkpoint"):
-        cmd.append("--grad-checkpoint")
-    if config.get("grad_accumulation_steps", 1) > 1:
-        cmd.append("--grad-accumulation-steps")
-        cmd.append(str(config["grad_accumulation_steps"]))
-    if config.get("rank") is not None:
-        cmd.append("--lora-rank")
-        cmd.append(str(config["rank"]))
-    if config.get("scale") is not None:
-        cmd.append("--lora-scale")
-        cmd.append(str(config["scale"]))
-    if config.get("dropout") is not None:
-        cmd.append("--lora-dropout")
-        cmd.append(str(config["dropout"]))
-    return cmd
 
 
 def _parse_training_line(line: str):
@@ -217,6 +224,125 @@ def _parse_training_line(line: str):
         return int(m.group(1)), "train", float(m.group(2))
 
     return None
+
+
+def _load_existing_results(experiments: list[dict]) -> list[dict]:
+    """Parse existing train.log files to extract best_val_loss and related metrics."""
+    all_results: list[dict] = []
+    for exp in experiments:
+        run_name = exp.get("run_name", "unnamed")
+        run_dir = pathlib.Path(exp["adapter_path"]).parent
+        log_path = run_dir / "train.log"
+
+        result = {
+            "run_name": run_name,
+            "best_step": None,
+            "best_val_loss": None,
+            "stopped_early": False,
+            "final_status": "unknown",
+            "test_loss": None,
+            "test_ppl": None,
+            "base_ppl": None,
+            "control_pass_rate": None,
+            "generation_tps": None,
+            "peak_memory_mb": None,
+        }
+
+        if log_path.exists():
+            best_val_loss = float("inf")
+            best_step = 0
+            climb_count = 0
+            early_stop_step = None
+
+            for line in log_path.read_text().splitlines():
+                clean = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", line)
+                parsed = _parse_training_line(clean)
+                if parsed is None:
+                    continue
+                step, event, value = parsed
+
+                if event == "val":
+                    if value < best_val_loss:
+                        best_val_loss = value
+                        best_step = step
+                        climb_count = 0
+                    else:
+                        climb_count += 1
+                        if climb_count >= 2:  # patience heuristic
+                            early_stop_step = step
+
+            if early_stop_step is not None and best_val_loss < float("inf"):
+                result["best_step"] = best_step
+                result["best_val_loss"] = best_val_loss
+                result["stopped_early"] = True
+                result["final_status"] = "early_stop"
+            elif best_val_loss < float("inf"):
+                result["best_step"] = best_step
+                result["best_val_loss"] = best_val_loss
+                result["stopped_early"] = False
+                result["final_status"] = "completed"
+        else:
+            print(f"  [WARN] No train.log for {run_name}, skipping.")
+
+        all_results.append(result)
+    return all_results
+
+
+# ---------------------------------------------------------------------------
+# Eval results persistence (shared across stages)
+# ---------------------------------------------------------------------------
+
+_EVAL_RESULTS_PATH = "eval_results.json"
+_GEN_RESULTS_PATH = "generation_results.jsonl"
+
+
+def _save_eval_results(results: dict, reports_dir: str) -> None:
+    """Persist eval results to disk so bench stage can read them."""
+    path = pathlib.Path(reports_dir) / _EVAL_RESULTS_PATH
+    with open(path, "w") as f:
+        json.dump(results, f, indent=2, default=str)
+
+
+def _load_eval_results(reports_dir: str) -> dict:
+    """Load cached eval results from disk, or return empty dict."""
+    path = pathlib.Path(reports_dir) / _EVAL_RESULTS_PATH
+    if path.exists():
+        try:
+            return json.loads(path.read_text())
+        except Exception:
+            pass
+    return {"base_scores": {}, "top3_scores": {}, "deltas": {}}
+
+
+def _save_generation_results(generations: list[dict], reports_dir: str) -> None:
+    """Persist generation results so bench stage can read them."""
+    path = pathlib.Path(reports_dir) / _GEN_RESULTS_PATH
+    with open(path, "w") as f:
+        for entry in generations:
+            f.write(json.dumps(entry) + "\n")
+
+
+def _load_generation_metrics(gen_path: pathlib.Path, config: dict) -> None:
+    """Parse a run's generations.jsonl for control_pass_rate and gen TPS."""
+    try:
+        lines = gen_path.read_text().strip().splitlines()
+        if not lines:
+            return
+        entries = [json.loads(l) for l in lines if l.strip()]
+        # Find the last control check entry (it has 'passed' key)
+        for entry in reversed(entries):
+            if "passed" in entry:
+                pass_count = sum(1 for e in entries if "passed" in e and e["passed"])
+                total = sum(1 for e in entries if "passed" in e)
+                config["control_pass_rate"] = f"{pass_count}/{total}"
+                break
+        # Try to extract generation_tps from a control entry that has it
+        for entry in entries:
+            if "generation_tps" in entry:
+                config["generation_tps"] = entry["generation_tps"]
+                break
+    except Exception:
+        pass
 
 
 def stage_train(config: dict, dry_run: bool, force: bool, patience: int = 1) -> dict:
@@ -355,8 +481,84 @@ def stage_train(config: dict, dry_run: bool, force: bool, patience: int = 1) -> 
 
 
 # ---------------------------------------------------------------------------
-# Stage 1 — Domain perplexity (no fuse needed)
+# Stage 1 — Domain perplexity (custom local implementation)
 # ---------------------------------------------------------------------------
+
+
+def _compute_perplexity_local(model_path: str, adapter_path: str | None,
+                              test_path: str, max_seq_length: int,
+                              seed: int, num_samples: int) -> dict[str, float]:
+    """
+    Compute perplexity locally by loading the model, tokenizing samples,
+    and averaging cross-entropy loss.  Returns {loss, ppl}.
+    """
+    if mx is None:
+        print("  [WARN] mlx.core not available. Skipping local perplexity.")
+        return {}
+
+    import numpy as np
+
+    try:
+        import mlx_lm
+        model, tokenizer = mlx_lm.load(
+            model_path,
+            adapter_path=adapter_path,
+            tokenizer_config={"trust_remote_code": True},
+        )
+    except Exception as e:
+        print(f"  [WARN] Could not load model for perplexity: {e}")
+        return {}
+
+    # Load test data
+    entries: list[dict] = []
+    with open(test_path) as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                entries.append(json.loads(line))
+
+    rng = random.Random(seed)
+    sampled = rng.sample(entries, min(num_samples, len(entries)))
+
+    losses: list[float] = []
+    total_tokens = 0
+
+    try:
+        from mlx.nn import losses as nn_losses
+    except ImportError:
+        import mlx.nn.losses as nn_losses
+
+    for entry in sampled:
+        messages = entry.get("messages", [])
+        if len(messages) < 2:
+            continue
+        # Build prompt from user messages, target is assistant response
+        prompt_parts = [m["content"] for m in messages if m.get("role") == "user"]
+        response_text = next(
+            (m.get("content", "") for m in messages if m.get("role") == "assistant"), ""
+        )
+        if not response_text:
+            continue
+
+        text = "\n".join(prompt_parts) + response_text
+        tokens = tokenizer.encode(text, max_tokens=max_seq_length)
+        if len(tokens) < 2:
+            continue
+
+        # Forward pass with logits for every position
+        inp = mx.array(tokens[:-1]).reshape(1, -1)
+        target = mx.array(tokens[1:]).reshape(1, -1)
+
+        logits = model(inp)
+        # Cross-entropy loss via mlx.nn.losses (returns per-token losses, mean them)
+        loss_arr = nn_losses.cross_entropy(logits, target)
+        losses.append(float(loss_arr.mean()))
+        total_tokens += len(tokens) - 1
+
+    if losses:
+        avg_loss = float(np.mean(losses))
+        return {"loss": round(avg_loss, 4), "ppl": round(math.exp(avg_loss), 4)}
+    return {}
 
 
 def _generate_test_data(data_dir: str) -> pathlib.Path:
@@ -397,34 +599,8 @@ def _generate_test_data(data_dir: str) -> pathlib.Path:
     return test_path
 
 
-def _build_perplexity_cmd(model_path: str, data_path: str,
-                          adapter_path: str | None, max_seq_length: int,
-                          seed: int, num_samples: int) -> list[str]:
-    cmd = [
-        sys.executable, "-m", "mlx_lm.perplexity",
-        "--model", model_path,
-        "--data-path", data_path,
-        "--num-samples", str(num_samples),
-        "--sequence-length", str(max_seq_length),
-        "--seed", str(seed),
-    ]
-    if adapter_path:
-        cmd.extend(["--adapter-path", adapter_path])
-    return cmd
-
-
-def _parse_perplexity_output(output: str) -> float | None:
-    """Extract test_loss from perplexity output."""
-    for line in output.splitlines():
-        clean = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", line).strip()
-        m = re.search(r"(?:Test )?loss\s*[:=]?\s*([\d.]+)", clean)
-        if m:
-            return float(m.group(1))
-    return None
-
-
 def stage_test(config: dict, dry_run: bool, num_test_samples: int = 50) -> dict:
-    """Run domain perplexity on base and adapter."""
+    """Run domain perplexity on base and adapter (local computation)."""
     run_name = config.get("run_name", "unnamed")
     adapters_file = config["adapter_path"]
     run_dir = pathlib.Path(adapters_file).parent
@@ -442,47 +618,22 @@ def stage_test(config: dict, dry_run: bool, num_test_samples: int = 50) -> dict:
         return {"run_name": run_name, "test_loss": None, "test_ppl": None}
 
     model_path = config["model"]
+    max_seq = config.get("max_seq_length", 1024)
+    seed = config.get("seed", DEFAULT_SEED)
     results: dict = {"run_name": run_name}
 
-    for label, apath in [("base", ""), ("adapter", adapters_file)]:
-        if dry_run:
-            print(f"  [DRY-RUN] Would compute {label} perplexity")
-            results[f"{label}_loss"] = None
-            results[f"{label}_ppl"] = None
-            continue
-
+    for label, apath in [("base", None), ("adapter", adapters_file)]:
         print(f"\n  STAGE 1 — {label} perplexity")
-        cmd = _build_perplexity_cmd(
-            model_path, str(test_data), apath,
-            config.get("max_seq_length", 1024),
-            config.get("seed", DEFAULT_SEED), num_test_samples
-        )
-
-        if dry_run:
-            print(f"    [DRY-RUN] {' '.join(cmd)}")
-            results[f"{label}_loss"] = None
-            results[f"{label}_ppl"] = None
-            continue
-
-        print(f"  Running: {' '.join(cmd)}")
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        except subprocess.TimeoutExpired:
-            print(f"  [ERROR] Timeout running {label} perplexity")
-            results[f"{label}_loss"] = None
-            results[f"{label}_ppl"] = None
-            continue
-
-        test_loss = _parse_perplexity_output(proc.stdout + proc.stderr)
-        if test_loss is not None:
-            test_ppl = math.exp(test_loss)
-            results[f"{label}_loss"] = round(test_loss, 4)
-            results[f"{label}_ppl"] = round(test_ppl, 4)
-            print(f"  {label}: loss={test_loss:.4f}, perplexity={test_ppl:.4f}")
+        metrics = _compute_perplexity_local(model_path, apath, str(test_data),
+                                            max_seq, seed, num_test_samples)
+        if metrics:
+            results[f"{label}_loss"] = metrics["loss"]
+            results[f"{label}_ppl"] = metrics["ppl"]
+            print(f"  {label}: loss={metrics['loss']:.4f}, perplexity={metrics['ppl']:.4f}")
         else:
             results[f"{label}_loss"] = None
             results[f"{label}_ppl"] = None
-            print(f"  [WARN] Could not parse perplexity output.")
+            print(f"  [WARN] Could not compute {label} perplexity.")
 
     return results
 
@@ -502,43 +653,85 @@ def _build_fuse_cmd(model_path: str, adapter_path: str, save_path: str) -> list[
 
 
 def _parse_lmeval_output(output: str) -> dict[str, float]:
-    """Parse lm-eval harness text output for benchmark scores."""
+    """Parse lm-eval harness output (JSON or text table) for benchmark scores.
+
+    Returns a flat dict like {"arc_easy_acc": 0.7, "arc_easy_acc_norm": 0.75,
+                              "hellaswag_acc": 0.4}.
+    """
+    import json as _json
+
     scores: dict[str, float] = {}
 
-    for line in output.splitlines():
-        clean = line.strip()
-        if not clean:
-            continue
-
-        # Pattern: "  task_name     value"  (tabular)
-        m = re.match(r"\S+\s+(\w+)\s+([\d.]+)%?", clean)
-        if m:
+    # 1) Try to extract JSON objects from output — mlx_lm.evaluate prints
+    #    "Results:" followed by one or more JSON objects (one per task).
+    for block in output.split("Results:"):
+        block_text = block.strip()
+        # Extract the task name if present
+        task_name = None
+        for i in range(len(block_text), 0, -1):
             try:
-                val = float(m.group(2))
-                scores[m.group(1)] = val / 100 if val > 1 else val
-            except ValueError:
-                pass
+                obj = _json.loads(block_text[:i])
+                if isinstance(obj, dict):
+                    task_name = obj.get("name")
+                _extract_scores_from_obj(obj, task_name, scores)
+                break
+            except _json.JSONDecodeError:
+                continue
 
-        # Pattern: {"task": {"key": val}}
-        m = re.search(r"\{['\"]?(\w+)['\"]?\s*:\s*\{[^}]*(['\"]?)(\w+)\2\s*:\s*([\d.]+)\}", clean)
-        if m:
-            val = float(m.group(4))
-            if m.group(1) not in scores:
-                scores[m.group(1)] = val
-
-    # Final fallback: any key: value pattern with reasonable value
+    # 2) If JSON found nothing, fall back to text table parsing
     if not scores:
         for line in output.splitlines():
-            m = re.match(r"(\w+(?:_\w+)*):\s*([\d.]+)", line.strip())
+            clean = line.strip()
+            if not clean:
+                continue
+
+            # Pattern: "  task_name     value"  (tabular)
+            m = re.match(r"\S+\s+(\w+)\s+([\d.]+)%?", clean)
             if m:
                 try:
                     val = float(m.group(2))
-                    if 0 <= val <= 100:
-                        scores[m.group(1)] = val / 100 if val > 1 else val
+                    scores[m.group(1)] = val / 100 if val > 1 else val
                 except ValueError:
                     pass
 
+            # Pattern: {"task": {"key": val}}
+            m2 = re.search(r"\{['\"]?(\w+)['\"]?\s*:\s*\{[^}]*(['\"]?)(\w+)\2\s*:\s*([\d.]+)\}", clean)
+            if m2:
+                val = float(m2.group(4))
+                if m2.group(1) not in scores:
+                    scores[m2.group(1)] = val
+
+        # Final fallback: any key: value pattern
+        if not scores:
+            for line in output.splitlines():
+                m3 = re.match(r"(\w+(?:_\w+)*):\s*([\d.]+)", line.strip())
+                if m3:
+                    try:
+                        val = float(m3.group(2))
+                        if 0 <= val <= 100:
+                            scores[m3.group(1)] = val / 100 if val > 1 else val
+                    except ValueError:
+                        pass
+
     return scores
+
+
+def _extract_scores_from_obj(obj: dict, task_name: str | None, scores: dict[str, float]) -> None:
+    """Extract metric scores from an lm-eval result dict (recursively).
+
+    Keys are prefixed with the task name to avoid collisions across tasks.
+    """
+    prefix = f"{task_name}_" if task_name else ""
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            if isinstance(val, (int, float)):
+                key_base = key.split(",none")[0] if ",none" in key else key
+                if key_base not in ("name", "alias", "sample_len"):
+                    full_key = f"{prefix}{key_base}" if prefix else key_base
+                    if 0 <= val <= 1:
+                        scores[full_key] = val
+            elif isinstance(val, dict):
+                _extract_scores_from_obj(val, task_name, scores)
 
 
 def _run_eval(model_path: str, benchmarks: list[str], limit: int, seed: int) -> dict[str, float]:
@@ -547,13 +740,15 @@ def _run_eval(model_path: str, benchmarks: list[str], limit: int, seed: int) -> 
         print(f"  [WARN] lm-eval not available. Skipping evaluation.")
         return {}
 
+    # Use mlx_lm CLI dispatch: "python -m mlx_lm evaluate --tasks ..."
+    # (note: space between mlx_lm and evaluate, NOT a dot)
     cmd = [
-        sys.executable, "-m", "mlx_lm.evaluate",
+        sys.executable, "-m", "mlx_lm", "evaluate",
         "--model", model_path,
-        "--tasks", ",".join(benchmarks),
-        "--limit", str(limit),
-        "--seed", str(seed),
     ]
+    # Each task is a separate argument (--tasks takes nargs="+")
+    cmd.extend(["--tasks", *benchmarks])
+    cmd.extend(["--limit", str(limit), "--seed", str(seed)])
 
     print(f"  Running: {' '.join(cmd)}")
     try:
@@ -562,7 +757,15 @@ def _run_eval(model_path: str, benchmarks: list[str], limit: int, seed: int) -> 
         print(f"  [ERROR] Evaluation timed out.")
         return {}
 
-    scores = _parse_lmeval_output(proc.stdout)
+    if proc.returncode != 0:
+        err_msg = proc.stderr[:500] if proc.stderr else "(no stderr)"
+        print(f"  [ERROR] Evaluation failed with exit code {proc.returncode}: {err_msg}")
+        return {}
+
+    output = proc.stdout + proc.stderr
+    scores = _parse_lmeval_output(output)
+    if not scores:
+        print(f"  [WARN] Could not parse evaluation output (first 300 chars: {repr(output[:300])})")
     for task, score in scores.items():
         print(f"    {task}: {score:.4f}")
     return scores
@@ -938,17 +1141,30 @@ def _parse_benchmark_output(output: str) -> dict[str, float]:
                 # Check for GB suffix in the line
                 if "GB" in output[max(0, m.end()-10):m.end()]:
                     val *= 1024
-            metrics[key] = val
+            if key not in metrics:  # keep first match (Averages line is last)
+                metrics[key] = val
 
-    # Fallback: scan for any numeric metric
-    if not metrics:
-        for line in output.splitlines():
-            m = re.search(r"([\w_]+)\s*[:=]\s*([\d.]+)", line)
-            if m and any(k in m.group(1).lower() for k in ("tps", "memory", "time", "tok", "sec")):
-                try:
-                    metrics[m.group(1)] = float(m.group(2))
-                except ValueError:
-                    pass
+    # Handle the mlx_lm.benchmark actual output format:
+    #   "Averages: prompt_tps=576.900, generation_tps=XXX, peak_memory=XXX"
+    avg_match = re.search(r"Averages:\s+(.+)", output)
+    if avg_match:
+        avg_line = avg_match.group(1)
+        for kv in avg_line.split(", "):
+            m = re.match(r"(\w+)=(\d+\.?\d*)", kv.strip())
+            if m:
+                key, val = m.group(1), float(m.group(2))
+                if key not in metrics:  # only fill if parser didn't find it
+                    metrics[key] = val
+
+    # Handle individual trial output: "Trial 1:  prompt_tps=576.900, ..."
+    for m in re.finditer(r"Trial \d+:\s+(.+)", output):
+        trial_line = m.group(1)
+        for kv in trial_line.split(", "):
+            m2 = re.match(r"(\w+)=(\d+\.?\d*)", kv.strip())
+            if m2:
+                key, val = m2.group(1), float(m2.group(2))
+                if key not in metrics:
+                    metrics[key] = val
 
     return metrics
 
@@ -999,6 +1215,9 @@ def stage_bench_top3(
                 print(f"    {key}: {val:.1f} MB")
             else:
                 print(f"    {key}: {val:.1f}")
+        # Also update the experiment config so leaderboard can pick it up.
+        cfg["generation_tps"] = metrics.get("generation_tps")
+        cfg["peak_memory_mb"] = metrics.get("peak_memory")
 
     return results
 
@@ -1138,8 +1357,11 @@ def _final_winner(all_results: list[dict], eval_results: dict, bench_results: di
 
     candidates: list[tuple[float, str]] = []
     for run_name, scores in top3.items():
-        # Average accuracy across tasks
-        acc_vals = [v for v in scores.values() if isinstance(v, (int, float)) and 0 <= v <= 1]
+        # Average accuracy across tasks — only acc/acc_norm, not stderr
+        acc_vals = [v for k, v in scores.items()
+                    if isinstance(v, (int, float))
+                    and 0 <= v <= 1
+                    and ("_acc" in k or "_acc_norm" in k)]
         avg_acc = sum(acc_vals) / len(acc_vals) if acc_vals else 0
 
         # Find corresponding run in all_results
@@ -1563,7 +1785,7 @@ def main() -> None:
     # Benchmark parameters
     bench_trials = sweep_cfg.get("bench_trials", 3)
     bench_prompt_tokens = args.bench_prompt_tokens
-    eval_benchmarks = sweep_cfg.get("eval_benchmarks", ["arc_easy", "hellaswag", "ifeval"])
+    eval_benchmarks = sweep_cfg.get("eval_benchmarks", ["arc_easy", "hellaswag"])
     eval_limit = args.eval_limit
 
     all_results: list[dict] = []
@@ -1590,14 +1812,52 @@ def main() -> None:
                 exp["stage_test"] = result
 
         # ---- Pre-select top 3 ----
+        # Merge stage results back into experiment dicts for _preselect_top3.
+        for exp in experiments:
+            st = exp.get("stage_train") or {}
+            stest = exp.get("stage_test") or {}
+            exp["best_val_loss"] = st.get("best_val_loss")
+            exp["best_step"] = st.get("best_step")
+            exp["stopped_early"] = st.get("stopped_early")
+            exp["final_status"] = st.get("final_status")
+            exp["test_ppl"] = stest.get("test_ppl")
+            exp["test_loss"] = stest.get("test_loss")
+            exp["base_ppl"] = stest.get("base_ppl")
+
         top3 = _preselect_top3(experiments, n=3)
 
         top3_names = {c.get("run_name") for c in top3}
         print(f"\n  Top 3 adapters for fusion/evaluation: {top3_names}")
 
     else:
-        top3 = []
-        top3_names = set()
+        # Stage eval (or bench/generate) without train/test:
+        # Load existing results from train logs and run test perplexity.
+        print(f"\n{'='*60}")
+        print(f"  Loading existing results from train logs")
+        print(f"{'='*60}")
+        existing = _load_existing_results(experiments)
+        for exp, res in zip(experiments, existing):
+            exp["best_val_loss"] = res["best_val_loss"]
+            exp["best_step"] = res["best_step"]
+            exp["stopped_early"] = res["stopped_early"]
+            exp["final_status"] = res["final_status"]
+
+        # Run test perplexity for any run that hasn't been tested yet.
+        print(f"\n{'='*60}")
+        print(f"  Running test perplexity on existing runs")
+        print(f"{'='*60}")
+        for exp in experiments:
+            if exp.get("test_ppl") is None:
+                result = stage_test(exp, args.dry_run, num_test_samples=50)
+                exp["test_ppl"] = result.get("test_ppl")
+                exp["test_loss"] = result.get("test_loss")
+                exp["base_ppl"] = result.get("base_ppl")
+
+        # Pre-select top 3 based on loaded + test results.
+        top3 = _preselect_top3(experiments, n=3)
+
+        top3_names = {c.get("run_name") for c in top3}
+        print(f"\n  Top 3 adapters for fusion/evaluation: {top3_names}")
 
     # -------------------------------------------------------------------
     # Phase 2: Fuse + eval top 3 (plus one-time base eval)
@@ -1616,6 +1876,10 @@ def main() -> None:
             if top3:
                 winner = top3[0].get("run_name")
 
+        # Persist eval results so bench/generate stages can read them.
+        if not args.dry_run:
+            _save_eval_results(eval_results, reports_dir)
+
     # -------------------------------------------------------------------
     # Phase 3: Qualitative generation all
     # -------------------------------------------------------------------
@@ -1631,6 +1895,14 @@ def main() -> None:
     # -------------------------------------------------------------------
     bench_results: dict = {"top3_bench": {}}
     if args.stage in ("bench", "all"):
+        # Load cached eval results so the final leaderboard is complete.
+        if not args.dry_run:
+            eval_results = _load_eval_results(reports_dir)
+            # Also load generation metrics from each run's generations.jsonl.
+            for exp in experiments:
+                gen_path = pathlib.Path(exp["adapter_path"]).parent / "generations.jsonl"
+                if gen_path.exists():
+                    _load_generation_metrics(gen_path, exp)
         bench_results = stage_bench_top3(top3, sweep_cfg["model"], args.dry_run)
 
         # Re-evaluate final winner now that we have bench data
@@ -1650,7 +1922,7 @@ def main() -> None:
     # -------------------------------------------------------------------
     # Phase 6: Leaderboard
     # -------------------------------------------------------------------
-    if args.stage in ("eval", "all") and not args.dry_run:
+    if args.stage in ("eval", "bench", "all") and not args.dry_run:
         compile_leaderboard(experiments, eval_results, bench_results, winner, reports_dir)
 
     # Final cleanup run

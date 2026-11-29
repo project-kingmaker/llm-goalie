@@ -75,3 +75,79 @@ Generated prompts are filtered if they:
 - Are empty or None (API errors)
 - Contain self-references ("excerpt", "passage", "book excerpt")
 - Exceed 150 words (likely generated an essay rather than a prompt)
+
+## LoRA/DoRA Training Sweep
+
+`sweep_and_bench.py` trains 4 LoRA/DoRA adapter configurations on the synthetic training data, fuses and evaluates them, and profiles speed/memory on Apple Silicon.
+
+### Quick start
+
+```bash
+# Full end-to-end sweep (train → test → eval → generate → bench)
+python3 sweep_and_bench.py --stage all --force
+
+# Run individual stages (if prior stages already completed)
+python3 sweep_and_bench.py --stage train --force
+python3 sweep_and_bench.py --stage test
+python3 sweep_and_bench.py --stage eval --force --keep-fused
+python3 sweep_and_bench.py --stage generate --force
+python3 sweep_and_bench.py --stage bench --force
+python3 sweep_and_bench.py --stage cleanup
+```
+
+`--force` re-runs a stage even if it already has a `.completed` marker.
+`--keep-fused` preserves the fused adapter directories after eval/bench so they can be benchmarked.
+
+### Experiment configurations
+
+Defined in `sweep_config.yaml` — 4 configurations across LoRA and DoRA:
+
+| Run | Type | Rank | Layers | Learning Rate | Result |
+|-----|------|------|--------|---------------|--------|
+| `lora_r4` | LoRA | 4 | 8 | 1e-5 | Full 120 iterations |
+| `lora_r8_l16_lr1e5` | LoRA | 8 | 16 | 1e-5 | Early stop at iter 110 |
+| `lora_r8_l16_lr2e5` | LoRA | 8 | 16 | 2e-5 | Early stop at iter 70 |
+| `dora_r8` | DoRA | 8 | 16 | 1e-5 | Early stop at iter 110 |
+
+Training parameters: 120 iterations max, `steps_per_eval=10`, `save_every=10`, `patience=2`, gradient accumulation = 2.
+
+### Sweep stages
+
+| Stage | Description | Scope |
+|-------|-------------|-------|
+| `train` (0) | LoRA/DoRA training with active early stopping | All 4 runs |
+| `test` (1) | Perplexity evaluation on held-out test set (50 samples) | All 4 runs |
+| `eval` (2) | Fuse adapters, run lm-eval (arc_easy + hellaswag), compute deltas | Top 3 by composite score |
+| `generate` (3) | Qualitative generation + control prompt heuristic checks | All 4 runs |
+| `bench` (4) | Speed/memory profiling on fused top 3 adapters | Top 3 only |
+| `cleanup` | Remove fused adapter directories and old checkpoints | All runs |
+
+Composite scoring combines training quality, eval deltas, control pass rates, and benchmark metrics into a single score for ranking.
+
+### Results summary
+
+**Winner: `lora_r8_l16_lr2e5_d10`** (LoRA, rank 8, 16 layers, lr 2e-5)
+
+| Metric | Value |
+|--------|-------|
+| Best validation loss | 2.659 at step 60 |
+| Early stop | Yes (patience exhausted at iter 70) |
+| Arc-easy accuracy delta | **+0.0200** vs base model |
+| Generation TPS (fused) | ~78 tok/s (256 prompt / 256 generation tokens) |
+| Peak memory | ~2.4 GB |
+
+All four adapters converge well — the three r8/L16 configs reach nearly identical val loss (~2.658) with DoRA not showing a measurable advantage over LoRA. The higher learning rate (2e-5) enables faster convergence, allowing early stopping at step 60 instead of 100+.
+
+The unfused base model scores 0.635 on arc_easy. Only `lora_r8_l16_lr2e5_d10` shows a positive delta (+0.0200); the other top 3 adapters have small negative deltas. All control prompt checks pass only 1/6 (sentence count), indicating the models do not reliably follow strict formatting constraints.
+
+### Report outputs
+
+Generated in `reports/`:
+
+| File | Contents |
+|------|----------|
+| `leaderboard.csv` | All metrics per run — training, perplexity, eval, control, benchmark, composite score |
+| `leaderboard.md` | Markdown leaderboard with rank, deltas table |
+| `comparison.md` | Qualitative comparison of test-set generations across runs |
+
+Adapter checkpoints and generations are stored per-run in `runs/<run_name>/` (adapters, fused model, generations.jsonl, train.log).
