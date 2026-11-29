@@ -1,11 +1,13 @@
-# sweep_config.yaml — Tuned for ~50–60 training examples (6-example valid.jsonl)
+# sweep_config.yaml — 6 experiments targeting the successful config region
 #
-# Schedule rationale:
-#   iters: 120  ≈ 2+ epochs at batch_size=1, grad_accum=2 over ~50 train examples
-#   steps_per_eval: 10  frequent eval → more early-stopping signals with tiny valid set
-#   save_every: 10  matches eval so best checkpoint is always available
-#   early_stop_patience: 2  one wobble tolerated before stopping (sensible for 6 valid examples)
-#   grad_accumulation_steps: 2  effective batch size of 2; reduces gradient noise at this scale
+# Successful config (adapters/iter100): rank=8, scale=20, dropout=0, 16 layers,
+#   600 iters, grad_accum=1, lr=1e-5, adam, no mask, seq=2048.
+#
+# Sweep structure:
+#   Runs 1–3: scale=20, dropout=0 (successful defaults) varying lr
+#   Run 4: scale=16 (old default vs successful 20)
+#   Run 5: dropout=0.05 (old default vs successful 0)
+#   Run 6: both scale=16 + dropout=0.05 (old defaults combined)
 
 model: "mlx-community/Llama-3.2-3B-Instruct-4bit"
 data_dir: "./data"
@@ -13,56 +15,72 @@ runs_dir: "./runs"
 reports_dir: "./reports"
 
 # Shared training schedule
-iters: 120
-steps_per_eval: 10
-save_every: 10
-early_stop_patience: 2
+iters: 100
+steps_per_eval: 25
+steps_per_report: 10
+save_every: 50
+early_stop_patience: 3
 max_seq_length: 1024
 batch_size: 1
 val_batches: -1
-grad_accumulation_steps: 2
+grad_accumulation_steps: 1
 grad_checkpoint: false
-optimizer: adamw
+optimizer: adam
 seed: 42
+mask_prompt: false
 
 # Experiments to sweep
 sweep:
-  # 1. Ultra-conservative floor: low rank + 8 layers to prevent memorization
-  - name: "lora_r4_l8_lr1e5_d05"
-    fine_tune_type: lora
-    rank: 4
-    scale: 16.0
-    num_layers: 8
-    learning_rate: 1.0e-5
-    dropout: 0.05
-    mask_prompt: true
-
-  # 2. Balanced baseline: rank 8 across upper 16 layers
-  - name: "lora_r8_l16_lr1e5_d10"
+  # 1. Baseline: successful config, low LR
+  - name: "lora_r8_l16_lr1e5"
     fine_tune_type: lora
     rank: 8
-    scale: 16.0
+    scale: 20.0
     num_layers: 16
     learning_rate: 1.0e-5
-    dropout: 0.1
-    mask_prompt: true
+    dropout: 0.0
 
-  # 3. Slightly faster LR with higher dropout to test stronger voice transfer
-  - name: "lora_r8_l16_lr2e5_d10"
+  # 2. Higher LR — faster convergence
+  - name: "lora_r8_l16_lr2e5"
     fine_tune_type: lora
     rank: 8
-    scale: 16.0
+    scale: 20.0
     num_layers: 16
     learning_rate: 2.0e-5
-    dropout: 0.1
-    mask_prompt: true
+    dropout: 0.0
 
-  # 4. Apples-to-apples DoRA comparison against Run 2
-  - name: "dora_r8_l16_lr1e5_d10"
-    fine_tune_type: dora
+  # 3. Highest LR — test convergence speed / stability at this scale
+  - name: "lora_r8_l16_lr5e5"
+    fine_tune_type: lora
+    rank: 8
+    scale: 20.0
+    num_layers: 16
+    learning_rate: 5.0e-5
+    dropout: 0.0
+
+  # 4. scale=16 (old default) — is 20 actually better?
+  - name: "lora_r8_l16_lr1e5_s16"
+    fine_tune_type: lora
     rank: 8
     scale: 16.0
     num_layers: 16
     learning_rate: 1.0e-5
-    dropout: 0.1
-    mask_prompt: true
+    dropout: 0.0
+
+  # 5. dropout=0.05 (old default) — is 0.0 actually better?
+  - name: "lora_r8_l16_lr1e5_d05"
+    fine_tune_type: lora
+    rank: 8
+    scale: 20.0
+    num_layers: 16
+    learning_rate: 1.0e-5
+    dropout: 0.05
+
+  # 6. Both old defaults: scale=16 + dropout=0.05
+  - name: "lora_r8_l16_lr1e5_s16_d05"
+    fine_tune_type: lora
+    rank: 8
+    scale: 16.0
+    num_layers: 16
+    learning_rate: 1.0e-5
+    dropout: 0.05
