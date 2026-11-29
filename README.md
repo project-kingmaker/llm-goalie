@@ -35,6 +35,28 @@ flowchart LR
 
 ---
 
+## 🤖 Agent-Assisted Workflow (Recommended)
+
+While `llm-goalie` can be operated via standard shell commands, **it is designed to be run through dialogue with an AI coding agent** (such as [`opencode`](https://github.com/opencode-ai), Claude Code, or Antigravity).
+
+Fine-tuning pipelines and hyperparameter tournaments are dynamic: they require interpreting source texts, forming hypotheses, crafting custom evaluation prompts, and navigating inevitable operational snags. An agent acts as your autonomous ML co-pilot:
+
+1. **Analyzing the Corpus & Generating `sweep_config.yaml`**
+   - Instead of guessing hyperparameter dimensions by hand, have an agent inspect your corpus in `chapters/` (measuring vocabulary, total token count, density, and structure).
+   - The agent writes a targeted `sweep_config.yaml` with tailored combinations of learning rate, LoRA rank ($r$), alpha scaling ($s$), and dropout calibrated specifically to your dataset scale.
+
+2. **Formulating Domain Testing Scenarios & Evaluation Gates**
+   - An agent can read your source texts and dynamically devise domain-specific test prompts and qualitative control tasks (tone checks, refusal boundaries, structured JSON extraction) to catch edge-case regressions during the qualitative generation stage.
+
+3. **Autonomous Supervision & Self-Healing Error Recovery**
+   - Fine-tuning runs inevitably encounter friction: remote back-translation API timeouts or rate limits, Metal memory pressure (OOMs), process hangs, or `lm-eval` harness dependencies.
+   - When running via an agent, it anticipates and detects these issues in real time: it can retry with backoff, tune down sequence lengths or batch sizes, resume from checkpoints with `--force`, or clean up intermediate fused directories to reclaim disk space without requiring human intervention.
+
+> [!TIP]
+> **Operating with an agent?** Point your agent directly to [**`AGENTS.md`**](AGENTS.md) for a comprehensive operational playbook covering script orchestration, sweep configuration recipes, and error recovery procedures.
+
+---
+
 ## Prerequisites
 
 - **Apple Silicon Mac** (Metal required for MLX training and inference)
